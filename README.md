@@ -58,7 +58,8 @@ choose **Reconfigure** to pair it again.
   before the action returns. Commands to the same device are serialized.
 - Omitting `transition`, or setting it to `0`, sends one immediate display command.
 - Turning a light off dims it to zero in its current colour, so a tap on the
-  lamp brings it back in that colour.
+  lamp brings it back in that colour. A plain turn on brings it back at the
+  brightness it had before, even after a fade to off.
 - Device firmware must support the Transition API. Unsupported transitions are
   reported as service errors; the integration does not stream software updates.
 

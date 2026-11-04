@@ -516,6 +516,48 @@ async def test_turn_off_keeps_the_colour_the_lamp_pushed(
     assert hass.states.get(entity_id).state == "off"
 
 
+async def test_turn_on_after_a_fade_to_off_restores_the_level_before_it(
+    hass: HomeAssistant,
+) -> None:
+    """A fade pushes its steps; a plain turn on returns to the level before it."""
+    entry = _entry()
+    client = _client()
+    entity_id = await _setup(hass, entry, client)
+    await _push(hass, client, EnodyFixtureState(0.8, 2700.0, None))
+
+    async def fade(fixture_id: str, flux: float, **kwargs: object) -> None:
+        for step in (0.6, 0.4, 0.2):
+            await _push(hass, client, EnodyFixtureState(step, 2700.0, None))
+        client.pushes.put_nowait((fixture_id, EnodyFixtureState(flux, 2700.0, None)))
+
+    client.async_display_fixture.side_effect = fade
+    await hass.services.async_call(
+        LIGHT_DOMAIN,
+        SERVICE_TURN_OFF,
+        {ATTR_ENTITY_ID: entity_id, ATTR_TRANSITION: 3},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "off"
+
+    client.async_display_fixture.side_effect = None
+    client.async_display_fixture.reset_mock()
+    await hass.services.async_call(
+        LIGHT_DOMAIN,
+        SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: entity_id},
+        blocking=True,
+    )
+
+    client.async_display_fixture.assert_awaited_once_with(
+        "fixture-1",
+        204 / 255,
+        color_temp_kelvin=2700,
+        xy_color=None,
+        transition=0,
+    )
+
+
 async def test_ended_push_session_refreshes_availability(
     hass: HomeAssistant,
 ) -> None:

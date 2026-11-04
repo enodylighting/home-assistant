@@ -150,6 +150,7 @@ class EnodyFixtureLight(CoordinatorEntity[EnodyCoordinator], LightEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light in its colour, so a tap on the lamp brings it back."""
         color_mode = self._attr_color_mode or ColorMode.COLOR_TEMP
+        brightness = self._attr_brightness
         try:
             await self.coordinator.client.async_display_fixture(
                 self._fixture_id,
@@ -174,3 +175,6 @@ class EnodyFixtureLight(CoordinatorEntity[EnodyCoordinator], LightEntity):
                 translation_domain=DOMAIN,
                 translation_key="communication_error",
             ) from err
+        # A fade pushes its steps as it runs, so a plain turn on would come
+        # back at the last one; it comes back at the level before the fade.
+        self._attr_brightness = brightness
