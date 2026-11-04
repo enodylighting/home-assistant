@@ -194,9 +194,6 @@ async def test_on_off_on_services_reuse_sdk_connection(hass: HomeAssistant) -> N
     sdk.Configuration.blackbody.side_effect = lambda cct: SimpleNamespace(
         cct=cct, chromaticity=None
     )
-    sdk.Configuration.flux.side_effect = lambda: SimpleNamespace(
-        cct=None, chromaticity=None
-    )
     sdk.Flux.relative.side_effect = lambda value: SimpleNamespace(value=value)
     entry = _entry()
     entry.add_to_hass(hass)
@@ -275,7 +272,11 @@ async def test_light_actions_wait_for_one_device_command(
     )
 
     client.async_display_fixture.assert_awaited_once_with(
-        "fixture-1", 0, transition=transition or 0
+        "fixture-1",
+        0,
+        color_temp_kelvin=3000,
+        xy_color=None,
+        transition=transition or 0,
     )
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "off"
@@ -486,6 +487,33 @@ async def test_turn_on_restores_the_brightness_before_off(
         xy_color=None,
         transition=0,
     )
+
+
+async def test_turn_off_keeps_the_colour_the_lamp_pushed(
+    hass: HomeAssistant,
+) -> None:
+    """Off dims to zero in the current colour instead of the equal-flux mix."""
+    entry = _entry()
+    client = _client()
+    entity_id = await _setup(hass, entry, client)
+    await _push(hass, client, EnodyFixtureState(0.5, None, (0.25, 0.35)))
+
+    await hass.services.async_call(
+        LIGHT_DOMAIN,
+        SERVICE_TURN_OFF,
+        {ATTR_ENTITY_ID: entity_id, ATTR_TRANSITION: 1.5},
+        blocking=True,
+    )
+
+    client.async_display_fixture.assert_awaited_once_with(
+        "fixture-1",
+        0,
+        color_temp_kelvin=None,
+        xy_color=(0.25, 0.35),
+        transition=1.5,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "off"
 
 
 async def test_ended_push_session_refreshes_availability(

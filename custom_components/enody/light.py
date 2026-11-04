@@ -148,11 +148,18 @@ class EnodyFixtureLight(CoordinatorEntity[EnodyCoordinator], LightEntity):
             ) from err
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        """Turn off the light; the fixture's push shows the result."""
+        """Turn off the light in its colour, so a tap on the lamp brings it back."""
+        color_mode = self._attr_color_mode or ColorMode.COLOR_TEMP
         try:
             await self.coordinator.client.async_display_fixture(
                 self._fixture_id,
                 0,
+                color_temp_kelvin=(
+                    self._attr_color_temp_kelvin
+                    if color_mode == ColorMode.COLOR_TEMP
+                    else None
+                ),
+                xy_color=self._attr_xy_color if color_mode == ColorMode.XY else None,
                 transition=kwargs.get(ATTR_TRANSITION, 0),
             )
         except EnodyError as err:

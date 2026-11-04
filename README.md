@@ -57,6 +57,8 @@ choose **Reconfigure** to pair it again.
   the device performs the interpolation. Home Assistant waits for completion
   before the action returns. Commands to the same device are serialized.
 - Omitting `transition`, or setting it to `0`, sends one immediate display command.
+- Turning a light off dims it to zero in its current colour, so a tap on the
+  lamp brings it back in that colour.
 - Device firmware must support the Transition API. Unsupported transitions are
   reported as service errors; the integration does not stream software updates.
 
