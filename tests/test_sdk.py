@@ -33,7 +33,7 @@ def test_sdk_color_and_transition_types() -> None:
 
 
 def test_sdk_keeps_the_native_runtime_for_live_reads() -> None:
-    """api._read_live_host relies on this private attribute of enody==0.2.3."""
+    """api._read_live_host relies on this private attribute of enody==0.3.0."""
     enody = _load_enody()
     native = object()
 

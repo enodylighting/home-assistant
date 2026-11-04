@@ -5,7 +5,7 @@ description = "Home Assistant custom integration for Enody devices"
 requires-python = ">=3.13.0"
 readme = "README.md"
 dependencies = [
-    "enody==0.2.3",
+    "enody==0.3.0",
 ]
 
 [project.optional-dependencies]
