@@ -46,16 +46,17 @@ choose **Reconfigure** to pair it again.
   the session has died, for example after the lamp restarts. A failed action
   refreshes availability at once and is never sent twice, because the lamp may
   already have applied it.
-- Each session subscribes to the lamp's fixture state, so the entity shows what
-  the lamp reports: its state when the session opens, then every change,
-  including taps on the lamp and other apps. A command changes the entity only
-  through the push that follows it. The 30 second poll stays as a watchdog that
-  proves the session and reconnects after the lamp restarts; a push stream that
-  ends checks the lamp at once.
+- Each session subscribes to the lamp's fixture state and gestures, so the light
+  shows what the lamp reports: its state when the session opens, then every
+  change, including taps on the lamp and other apps. A command changes the light
+  only through the push that follows it. The 30 second poll stays as a watchdog
+  that proves the session and reconnects after the lamp restarts; a push stream
+  that ends checks the lamp at once.
 - The `transition` parameter on `light.turn_on` and `light.turn_off` specifies a
   linear fade duration in seconds. Each fade sends one SDK Transition command;
   the device performs the interpolation. Home Assistant waits for completion
   before the action returns. Commands to the same device are serialized.
+- Each lamp also has a **Gesture** event entity, described below.
 - Omitting `transition`, or setting it to `0`, sends one immediate display command.
 - Turning a light off dims it to zero in its current colour, so a tap on the
   lamp brings it back in that colour. A plain turn on brings it back at the
@@ -74,6 +75,46 @@ data:
   color_temp_kelvin: 2700
   transition: 2
 ```
+
+## Gestures
+
+The **Gesture** event entity fires each time someone touches the lamp, with the
+gesture as its event type: `tap`, `hold`, for taps whose last is held, or
+`hold_end`. A tap or a hold has how many taps it took in its `tap_count`
+attribute: a double tap is a `tap` with a `tap_count` of 2, and a touch held
+without a tap first is a `hold` with a `tap_count` of 1. A hold fires its event
+once, as it starts, and `hold_end` when it is released; nothing fires while it
+is held.
+
+The lamp still acts on each gesture itself: a tap turns it on or off, a held
+touch brightens it, and while it is on, double and triple taps and their holds
+change its brightness or colour. An automation runs alongside, so double and
+triple taps on a lamp that is off are free for automations.
+
+For example, toggle another light with a double tap:
+
+```yaml
+triggers:
+  - trigger: event.received
+    target:
+      entity_id: event.enody_ep01_gesture
+    options:
+      event_type:
+        - tap
+conditions:
+  - condition: state
+    entity_id: event.enody_ep01_gesture
+    attribute: tap_count
+    state: 2
+actions:
+  - action: light.toggle
+    target:
+      entity_id: light.living_room
+```
+
+On Home Assistant releases without the **Event received** trigger, use a state
+trigger on the entity with conditions on its `event_type` and `tap_count`
+attributes.
 
 ## Troubleshooting
 

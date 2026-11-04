@@ -1,0 +1,9 @@
+{
+  "entity": {
+    "event": {
+      "gesture": {
+        "default": "mdi:gesture-tap"
+      }
+    }
+  }
+}

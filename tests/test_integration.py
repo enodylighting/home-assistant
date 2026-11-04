@@ -1,12 +1,15 @@
-"""Tests for setup and the Enody light entity."""
+"""Tests for setup and the Enody entities."""
 
 import asyncio
 import queue
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
+from homeassistant.components.event import ATTR_EVENT_TYPE, ATTR_EVENT_TYPES
+from homeassistant.components.event import DOMAIN as EVENT_DOMAIN
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
@@ -27,7 +30,7 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -41,12 +44,16 @@ from custom_components.enody.api import (
     EnodyDependencyError,
     EnodyDeviceInfo,
     EnodyFixtureState,
+    EnodyGesture,
 )
 from custom_components.enody.const import (
+    ATTR_TAP_COUNT,
     CONF_ENDPOINT,
     CONF_TOKEN,
     DOMAIN,
     FIXTURE_STATE_SUBJECT,
+    GESTURE_SUBJECT,
+    GESTURES,
 )
 
 HOST_ID = "98a316b1-bf8c-4000-8000-000000000001"
@@ -87,7 +94,7 @@ def _client() -> Mock:
         state = EnodyFixtureState(flux, color_temp_kelvin, xy_color)
         client.pushes.put_nowait((fixture_id, state))
 
-    async def next_state() -> tuple[str, EnodyFixtureState]:
+    async def next_push() -> tuple[str, EnodyFixtureState] | EnodyGesture:
         push = await client.pushes.get()
         if isinstance(push, Exception):
             raise push
@@ -95,31 +102,36 @@ def _client() -> Mock:
 
     client.async_get_info = AsyncMock(return_value=DEVICE_INFO)
     client.async_display_fixture = AsyncMock(side_effect=display)
-    client.async_next_state = AsyncMock(side_effect=next_state)
+    client.async_next_push = AsyncMock(side_effect=next_push)
     client.async_disconnect = AsyncMock()
     return client
 
 
-async def _push(hass: HomeAssistant, client: Mock, state: EnodyFixtureState) -> None:
-    """Push a fixture state as the device would, and let the listener show it."""
-    client.pushes.put_nowait(("fixture-1", state))
+async def _push(
+    hass: HomeAssistant, client: Mock, pushed: EnodyFixtureState | EnodyGesture
+) -> None:
+    """Push a state or gesture as the device would, and let the listener show it."""
+    gesture = isinstance(pushed, EnodyGesture)
+    client.pushes.put_nowait(pushed if gesture else ("fixture-1", pushed))
     await hass.async_block_till_done()
 
 
-async def _until(hass: HomeAssistant, entity_id: str, expected: str) -> None:
-    """Wait for a push that an executor thread read to reach the state."""
-    reached = asyncio.Event()
+async def _until(
+    hass: HomeAssistant, entity_id: str, reached: Callable[[State], bool]
+) -> None:
+    """Wait for a push that an executor thread read to reach the entity."""
+    done = asyncio.Event()
 
     @callback
     def check(_event: Event | None = None) -> None:
-        if hass.states.get(entity_id).state == expected:
-            reached.set()
+        if reached(hass.states.get(entity_id)):
+            done.set()
 
     unsubscribe = async_track_state_change_event(hass, entity_id, check)
     check()
     try:
         async with asyncio.timeout(1):
-            await reached.wait()
+            await done.wait()
     finally:
         unsubscribe()
 
@@ -132,8 +144,17 @@ async def _setup(hass: HomeAssistant, entry: MockConfigEntry, client: Mock) -> s
         await hass.async_block_till_done()
 
     entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-    assert len(entities) == 1
-    return entities[0].entity_id
+    assert sorted(entity.domain for entity in entities) == [EVENT_DOMAIN, LIGHT_DOMAIN]
+    return next(
+        entity.entity_id for entity in entities if entity.domain == LIGHT_DOMAIN
+    )
+
+
+def _gesture_entity_id(hass: HomeAssistant) -> str:
+    """Return the entity ID of the lamp's gesture events."""
+    return er.async_get(hass).async_get_entity_id(
+        EVENT_DOMAIN, DOMAIN, f"{HOST_ID}_gesture"
+    )
 
 
 async def test_setup_creates_one_light_that_shows_pushes(hass: HomeAssistant) -> None:
@@ -201,9 +222,13 @@ async def test_on_off_on_services_reuse_sdk_connection(hass: HomeAssistant) -> N
     with patch("custom_components.enody.api._load_enody", return_value=sdk):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
-        entity_id = entities[0].entity_id
-        runtime.subscribe.assert_called_once_with(FIXTURE_STATE_SUBJECT)
+        entity_id = er.async_get(hass).async_get_entity_id(
+            LIGHT_DOMAIN, DOMAIN, f"{HOST_ID}_fixture-1"
+        )
+        assert runtime.subscribe.call_args_list == [
+            call(FIXTURE_STATE_SUBJECT),
+            call(f"{GESTURE_SUBJECT}.*"),
+        ]
         for service, expected in (
             (SERVICE_TURN_ON, "on"),
             (SERVICE_TURN_OFF, "off"),
@@ -215,7 +240,23 @@ async def test_on_off_on_services_reuse_sdk_connection(hass: HomeAssistant) -> N
                 {ATTR_ENTITY_ID: entity_id},
                 blocking=True,
             )
-            await _until(hass, entity_id, expected)
+            await _until(hass, entity_id, lambda state, on=expected: state.state == on)
+        pushes.put(
+            SimpleNamespace(
+                subject=f"{GESTURE_SUBJECT}.hold",
+                resource=None,
+                state=None,
+                tap_count=2,
+            )
+        )
+        await _until(
+            hass,
+            _gesture_entity_id(hass),
+            lambda state: (
+                state.attributes.get(ATTR_EVENT_TYPE) == "hold"
+                and state.attributes.get(ATTR_TAP_COUNT) == 2
+            ),
+        )
         await entry.runtime_data.async_refresh()
         assert hass.states.get(entity_id).state == "on"
         sdk.WifiConnection.runtime_from_endpoint.assert_called_once()
@@ -463,6 +504,46 @@ async def test_taps_on_the_lamp_reach_home_assistant(hass: HomeAssistant) -> Non
     client.async_display_fixture.assert_not_awaited()
 
 
+async def test_gestures_on_the_lamp_fire_its_event_entity(hass: HomeAssistant) -> None:
+    """Each gesture the lamp pushes fires its event entity once, in order."""
+    entry = _entry()
+    client = _client()
+    light_id = await _setup(hass, entry, client)
+    gesture_id = _gesture_entity_id(hass)
+    assert hass.states.get(gesture_id).state == STATE_UNKNOWN
+    assert hass.states.get(gesture_id).attributes[ATTR_EVENT_TYPES] == GESTURES
+    fired: list[tuple[str, int | None]] = []
+
+    @callback
+    def record(event: Event) -> None:
+        attributes = event.data["new_state"].attributes
+        fired.append((attributes[ATTR_EVENT_TYPE], attributes.get(ATTR_TAP_COUNT)))
+
+    async_track_state_change_event(hass, gesture_id, record)
+    gestures = [("tap", 2), ("hold", 3), ("hold_end", None), ("tap", 2)]
+    for event_type, tap_count in gestures:
+        await _push(hass, client, EnodyGesture(event_type, tap_count))
+
+    assert fired == gestures
+    assert hass.states.get(light_id).state == STATE_UNKNOWN
+
+
+async def test_gestures_the_entity_does_not_know_fire_nothing(
+    hass: HomeAssistant,
+) -> None:
+    """A gesture from newer firmware is ignored."""
+    entry = _entry()
+    client = _client()
+    await _setup(hass, entry, client)
+    gesture_id = _gesture_entity_id(hass)
+
+    await _push(hass, client, EnodyGesture("swipe", None))
+    assert hass.states.get(gesture_id).state == STATE_UNKNOWN
+
+    await _push(hass, client, EnodyGesture("tap", 1))
+    assert hass.states.get(gesture_id).attributes[ATTR_EVENT_TYPE] == "tap"
+
+
 async def test_turn_on_restores_the_brightness_before_off(
     hass: HomeAssistant,
 ) -> None:
@@ -591,12 +672,14 @@ async def test_coordinator_updates_entity_availability(hass: HomeAssistant) -> N
     await coordinator.async_refresh()
 
     assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+    assert hass.states.get(_gesture_entity_id(hass)).state == STATE_UNAVAILABLE
 
     client.async_get_info.side_effect = None
     client.async_get_info.return_value = DEVICE_INFO
     await coordinator.async_refresh()
 
     assert hass.states.get(entity_id).state == STATE_UNKNOWN
+    assert hass.states.get(_gesture_entity_id(hass)).state == STATE_UNKNOWN
 
 
 async def test_setup_retries_when_device_is_offline(hass: HomeAssistant) -> None:

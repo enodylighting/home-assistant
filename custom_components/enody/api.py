@@ -10,7 +10,12 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from .const import FIXTURE_STATE_SUBJECT, MODEL, PUSH_WAIT_TIMEOUT_SECONDS
+from .const import (
+    FIXTURE_STATE_SUBJECT,
+    GESTURE_SUBJECT,
+    MODEL,
+    PUSH_WAIT_TIMEOUT_SECONDS,
+)
 
 ApprovalCallback = Callable[[str], None]
 LOGGER = getLogger(__name__)
@@ -58,6 +63,14 @@ class EnodyFixtureState:
     flux: float
     color_temp_kelvin: float | None
     xy_color: tuple[float, float] | None
+
+
+@dataclass(frozen=True)
+class EnodyGesture:
+    """A gesture made on the device, and how many taps a tap or a hold took."""
+
+    event_type: str
+    tap_count: int | None
 
 
 def _load_enody() -> Any:
@@ -179,15 +192,20 @@ class EnodyClient:
                     enody.Transition.linear(configuration, target_flux, transition)
                 )
 
-    async def async_next_state(self) -> tuple[str, EnodyFixtureState] | None:
-        """Wait for a fixture state the device pushes, or None after a while."""
-        return await self._hass.async_add_executor_job(self._next_state_sync)
+    async def async_next_push(
+        self,
+    ) -> tuple[str, EnodyFixtureState] | EnodyGesture | None:
+        """Wait for a fixture state or gesture the device pushes, or None."""
+        return await self._hass.async_add_executor_job(self._next_push_sync)
 
-    def _next_state_sync(self) -> tuple[str, EnodyFixtureState] | None:
+    def _next_push_sync(self) -> tuple[str, EnodyFixtureState] | EnodyGesture | None:
         """Wait on the open session without the lock, so commands go on.
 
         Only polls and commands open sessions. A session this client closed
         or replaced ends the wait quietly; one that ended by itself is closed.
+        A state comes back with its fixture. A gesture is made on the device,
+        not a fixture, so it comes back alone: its event type, such as tap,
+        and its tap count.
         """
         with self._lock:
             if self._runtime is None:
@@ -203,7 +221,14 @@ class EnodyClient:
                     return None
                 self._disconnect_locked()
             raise EnodyCannotConnect("The Enody session ended") from err
-        if event is None or event.resource is None or event.state is None:
+        if event is None:
+            return None
+        if event.state is None:
+            parent, _, gesture = event.subject.rpartition(".")
+            if parent != GESTURE_SUBJECT:
+                return None
+            return EnodyGesture(gesture.replace("-", "_"), event.tap_count)
+        if event.resource is None:
             return None
         configuration, flux = event.state
         chromaticity = configuration.chromaticity
@@ -246,7 +271,8 @@ class EnodyClient:
     def _prove_runtime_locked(self, enody: Any) -> None:
         """Open a subscribed connection if there is none, then read from it.
 
-        The subscription pushes the current state first, then every change.
+        The subscriptions push the current state first, then every change and
+        every gesture.
         """
         if self._runtime is not None and not self._runtime.is_connected():
             self._disconnect_locked()
@@ -258,6 +284,7 @@ class EnodyClient:
             )
             self._runtime.connect()
             self._runtime.subscribe(FIXTURE_STATE_SUBJECT)
+            self._runtime.subscribe(f"{GESTURE_SUBJECT}.*")
             self._session_changed.notify_all()
         _read_live_host(self._runtime)
 

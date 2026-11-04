@@ -46,6 +46,25 @@
       "wrong_device": "The paired device does not match this config entry"
     }
   },
+  "entity": {
+    "event": {
+      "gesture": {
+        "name": "Gesture",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "hold": "Hold",
+              "hold_end": "Hold end",
+              "tap": "Tap"
+            }
+          },
+          "tap_count": {
+            "name": "Tap count"
+          }
+        }
+      }
+    }
+  },
   "exceptions": {
     "communication_error": {
       "message": "Unable to communicate with the Enody device."

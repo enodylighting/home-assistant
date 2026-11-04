@@ -7,6 +7,7 @@ from logging import getLogger
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
@@ -15,6 +16,7 @@ from .api import (
     EnodyDeviceInfo,
     EnodyError,
     EnodyFixtureState,
+    EnodyGesture,
 )
 from .const import DEFAULT_SCAN_INTERVAL_SECONDS, DOMAIN
 
@@ -41,6 +43,7 @@ class EnodyCoordinator(DataUpdateCoordinator[EnodyDeviceInfo]):
         )
         self.client = client
         self.states: dict[str, EnodyFixtureState] = {}
+        self.gesture_signal = f"{DOMAIN}_gesture_{entry.entry_id}"
         self.listener: Task[None] | None = None
 
     async def _async_update_data(self) -> EnodyDeviceInfo:
@@ -56,15 +59,19 @@ class EnodyCoordinator(DataUpdateCoordinator[EnodyDeviceInfo]):
             raise UpdateFailed("Unable to communicate with the Enody device") from err
 
     async def async_listen(self) -> None:
-        """Show each fixture state the device pushes, until cancelled."""
+        """Show each state and gesture the device pushes, until cancelled."""
         while True:
             try:
-                push = await self.client.async_next_state()
+                push = await self.client.async_next_push()
             except EnodyError:
                 LOGGER.debug("Enody push session ended", exc_info=True)
                 await self.async_request_refresh()
                 continue
-            if push is not None:
-                fixture_id, state = push
-                self.states[fixture_id] = state
-                self.async_update_listeners()
+            if push is None:
+                continue
+            if isinstance(push, EnodyGesture):
+                async_dispatcher_send(self.hass, self.gesture_signal, push)
+                continue
+            fixture_id, state = push
+            self.states[fixture_id] = state
+            self.async_update_listeners()

@@ -10,7 +10,7 @@ from .api import EnodyClient
 from .const import CONF_ENDPOINT, CONF_TOKEN, DOMAIN
 from .coordinator import EnodyCoordinator
 
-PLATFORMS = [Platform.LIGHT]
+PLATFORMS = [Platform.EVENT, Platform.LIGHT]
 
 type EnodyConfigEntry = ConfigEntry[EnodyCoordinator]
 

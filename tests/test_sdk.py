@@ -38,3 +38,10 @@ def test_sdk_keeps_the_native_runtime_for_live_reads() -> None:
     native = object()
 
     assert enody.interface.Runtime.from_rs(native)._runtime_rs is native
+
+
+def test_sdk_events_carry_a_tap_count() -> None:
+    """api._next_push_sync reads each pushed gesture's tap count."""
+    enody = _load_enody()
+
+    assert hasattr(enody._enody_rs.Event, "tap_count")
