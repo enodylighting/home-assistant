@@ -46,12 +46,16 @@ choose **Reconfigure** to pair it again.
   the session has died, for example after the lamp restarts. A failed action
   refreshes availability at once and is never sent twice, because the lamp may
   already have applied it.
-- Home Assistant marks the entity as assumed state and tracks the last
-  successful target while the integration is running.
+- Each session subscribes to the lamp's fixture state, so the entity shows what
+  the lamp reports: its state when the session opens, then every change,
+  including taps on the lamp and other apps. A command changes the entity only
+  through the push that follows it. The 30 second poll stays as a watchdog that
+  proves the session and reconnects after the lamp restarts; a push stream that
+  ends checks the lamp at once.
 - The `transition` parameter on `light.turn_on` and `light.turn_off` specifies a
   linear fade duration in seconds. Each fade sends one SDK Transition command;
   the device performs the interpolation. Home Assistant waits for completion
-  before updating its assumed state. Commands to the same device are serialized.
+  before the action returns. Commands to the same device are serialized.
 - Omitting `transition`, or setting it to `0`, sends one immediate display command.
 - Device firmware must support the Transition API. Unsupported transitions are
   reported as service errors; the integration does not stream software updates.

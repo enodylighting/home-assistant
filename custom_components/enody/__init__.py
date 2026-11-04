@@ -7,7 +7,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import Event, HomeAssistant
 
 from .api import EnodyClient
-from .const import CONF_ENDPOINT, CONF_TOKEN
+from .const import CONF_ENDPOINT, CONF_TOKEN, DOMAIN
 from .coordinator import EnodyCoordinator
 
 PLATFORMS = [Platform.LIGHT]
@@ -35,6 +35,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnodyConfigEntry) -> boo
         await client.async_disconnect()
         raise
 
+    coordinator.listener = entry.async_create_background_task(
+        hass, coordinator.async_listen(), f"{DOMAIN} push listener"
+    )
+
     async def async_stop(_event: Event) -> None:
         """Close the device connection when Home Assistant stops."""
         await client.async_disconnect()
@@ -49,5 +53,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: EnodyConfigEntry) -> bo
     """Unload an Enody config entry."""
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
-    await entry.runtime_data.client.async_disconnect()
+    coordinator = entry.runtime_data
+    # Stop listening first, or the listener waits again on the closed client.
+    if coordinator.listener is not None:
+        coordinator.listener.cancel()
+    await coordinator.client.async_disconnect()
     return True

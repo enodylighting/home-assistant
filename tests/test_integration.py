@@ -1,6 +1,9 @@
 """Tests for setup and the Enody light entity."""
 
 import asyncio
+import queue
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -24,10 +27,11 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.enody import async_unload_entry
@@ -36,11 +40,13 @@ from custom_components.enody.api import (
     EnodyClient,
     EnodyDependencyError,
     EnodyDeviceInfo,
+    EnodyFixtureState,
 )
 from custom_components.enody.const import (
     CONF_ENDPOINT,
     CONF_TOKEN,
     DOMAIN,
+    FIXTURE_STATE_SUBJECT,
 )
 
 HOST_ID = "98a316b1-bf8c-4000-8000-000000000001"
@@ -66,12 +72,56 @@ def _entry() -> MockConfigEntry:
 
 
 def _client() -> Mock:
-    """Create a mocked Enody client."""
+    """Create a mocked Enody client whose fixture pushes what it displays."""
     client = Mock(spec=EnodyClient)
+    client.pushes = asyncio.Queue()
+
+    async def display(
+        fixture_id: str,
+        flux: float,
+        *,
+        color_temp_kelvin: int | None = None,
+        xy_color: tuple[float, float] | None = None,
+        transition: float = 0,
+    ) -> None:
+        state = EnodyFixtureState(flux, color_temp_kelvin, xy_color)
+        client.pushes.put_nowait((fixture_id, state))
+
+    async def next_state() -> tuple[str, EnodyFixtureState]:
+        push = await client.pushes.get()
+        if isinstance(push, Exception):
+            raise push
+        return push
+
     client.async_get_info = AsyncMock(return_value=DEVICE_INFO)
-    client.async_display_fixture = AsyncMock()
+    client.async_display_fixture = AsyncMock(side_effect=display)
+    client.async_next_state = AsyncMock(side_effect=next_state)
     client.async_disconnect = AsyncMock()
     return client
+
+
+async def _push(hass: HomeAssistant, client: Mock, state: EnodyFixtureState) -> None:
+    """Push a fixture state as the device would, and let the listener show it."""
+    client.pushes.put_nowait(("fixture-1", state))
+    await hass.async_block_till_done()
+
+
+async def _until(hass: HomeAssistant, entity_id: str, expected: str) -> None:
+    """Wait for a push that an executor thread read to reach the state."""
+    reached = asyncio.Event()
+
+    @callback
+    def check(_event: Event | None = None) -> None:
+        if hass.states.get(entity_id).state == expected:
+            reached.set()
+
+    unsubscribe = async_track_state_change_event(hass, entity_id, check)
+    check()
+    try:
+        async with asyncio.timeout(1):
+            await reached.wait()
+    finally:
+        unsubscribe()
 
 
 async def _setup(hass: HomeAssistant, entry: MockConfigEntry, client: Mock) -> str:
@@ -86,7 +136,7 @@ async def _setup(hass: HomeAssistant, entry: MockConfigEntry, client: Mock) -> s
     return entities[0].entity_id
 
 
-async def test_setup_creates_one_assumed_state_light(hass: HomeAssistant) -> None:
+async def test_setup_creates_one_light_that_shows_pushes(hass: HomeAssistant) -> None:
     """Setup creates the minimal entity and device model."""
     entry = _entry()
     client = _client()
@@ -97,8 +147,14 @@ async def test_setup_creates_one_assumed_state_light(hass: HomeAssistant) -> Non
     assert entry.runtime_data.client is client
     state = hass.states.get(entity_id)
     assert state.state == STATE_UNKNOWN
-    assert state.attributes["assumed_state"] is True
+    assert "assumed_state" not in state.attributes
     assert state.attributes[ATTR_SUPPORTED_FEATURES] & LightEntityFeature.TRANSITION
+
+    await _push(hass, client, EnodyFixtureState(0.5, 2700.0, None))
+    state = hass.states.get(entity_id)
+    assert state.state == "on"
+    assert state.attributes[ATTR_BRIGHTNESS] == 128
+    assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == 2700
 
     devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
     assert len(devices) == 1
@@ -107,18 +163,41 @@ async def test_setup_creates_one_assumed_state_light(hass: HomeAssistant) -> Non
 
 
 async def test_on_off_on_services_reuse_sdk_connection(hass: HomeAssistant) -> None:
-    """The real adapter shares one runtime across HA services and polling."""
+    """The real adapter shares one runtime across services, polls and pushes."""
+    pushes: queue.Queue[Any] = queue.Queue()
+
+    def next_event(timeout: float) -> Any:
+        try:
+            push = pushes.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if push is None:
+            raise RuntimeError("Canceled")
+        return push
+
     fixture = Mock()
     fixture.identifier.return_value = "fixture-1"
+    fixture.display.side_effect = lambda configuration, flux: pushes.put(
+        SimpleNamespace(resource="fixture-1", state=(configuration, flux))
+    )
     host = Mock()
     host.identifier.return_value = HOST_ID
-    host.version.return_value = "0.2.0"
+    host.version.return_value = "0.3.0"
     host.fixtures.return_value = [fixture]
     runtime = Mock()
     runtime.host.return_value = host
     runtime.is_connected.return_value = True
+    runtime.next_event.side_effect = next_event
+    runtime.disconnect.side_effect = lambda: pushes.put(None)
     sdk = Mock()
     sdk.WifiConnection.runtime_from_endpoint.return_value = runtime
+    sdk.Configuration.blackbody.side_effect = lambda cct: SimpleNamespace(
+        cct=cct, chromaticity=None
+    )
+    sdk.Configuration.flux.side_effect = lambda: SimpleNamespace(
+        cct=None, chromaticity=None
+    )
+    sdk.Flux.relative.side_effect = lambda value: SimpleNamespace(value=value)
     entry = _entry()
     entry.add_to_hass(hass)
 
@@ -127,6 +206,7 @@ async def test_on_off_on_services_reuse_sdk_connection(hass: HomeAssistant) -> N
         await hass.async_block_till_done()
         entities = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
         entity_id = entities[0].entity_id
+        runtime.subscribe.assert_called_once_with(FIXTURE_STATE_SUBJECT)
         for service, expected in (
             (SERVICE_TURN_ON, "on"),
             (SERVICE_TURN_OFF, "off"),
@@ -138,7 +218,7 @@ async def test_on_off_on_services_reuse_sdk_connection(hass: HomeAssistant) -> N
                 {ATTR_ENTITY_ID: entity_id},
                 blocking=True,
             )
-            assert hass.states.get(entity_id).state == expected
+            await _until(hass, entity_id, expected)
         await entry.runtime_data.async_refresh()
         assert hass.states.get(entity_id).state == "on"
         sdk.WifiConnection.runtime_from_endpoint.assert_called_once()
@@ -179,6 +259,7 @@ async def test_light_actions_wait_for_one_device_command(
         xy_color=None,
         transition=transition or 0,
     )
+    await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "on"
     assert hass.states.get(entity_id).attributes[ATTR_BRIGHTNESS] == 128
 
@@ -196,6 +277,7 @@ async def test_light_actions_wait_for_one_device_command(
     client.async_display_fixture.assert_awaited_once_with(
         "fixture-1", 0, transition=transition or 0
     )
+    await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "off"
 
 
@@ -227,6 +309,7 @@ async def test_light_xy_action_uses_one_device_command(
         xy_color=(0.25, 0.35),
         transition=transition,
     )
+    await hass.async_block_till_done()
     assert hass.states.get(entity_id).attributes[ATTR_XY_COLOR] == (0.25, 0.35)
 
 
@@ -296,6 +379,7 @@ async def test_turn_off_failure_preserves_the_on_state(
         {ATTR_ENTITY_ID: entity_id},
         blocking=True,
     )
+    await hass.async_block_till_done()
     client.async_display_fixture.side_effect = EnodyCannotConnect("offline")
     client.async_get_info.side_effect = EnodyCannotConnect("offline")
 
@@ -316,10 +400,10 @@ async def test_turn_off_failure_preserves_the_on_state(
 
 
 @pytest.mark.parametrize("service", [SERVICE_TURN_ON, SERVICE_TURN_OFF])
-async def test_transition_publishes_state_only_after_completion(
+async def test_state_comes_from_the_push_not_the_command(
     hass: HomeAssistant, service: str
 ) -> None:
-    """A pending fade leaves the last successful state intact."""
+    """A fade, pending or finished, changes nothing until the fixture pushes."""
     entry = _entry()
     client = _client()
     entity_id = await _setup(hass, entry, client)
@@ -347,10 +431,83 @@ async def test_transition_publishes_state_only_after_completion(
     finally:
         completed.set()
         await asyncio.wait_for(task, 1)
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == STATE_UNKNOWN
 
-    assert hass.states.get(entity_id).state == (
-        "on" if service == SERVICE_TURN_ON else "off"
+    on = service == SERVICE_TURN_ON
+    await _push(hass, client, EnodyFixtureState(1.0 if on else 0.0, 2700.0, None))
+    assert hass.states.get(entity_id).state == ("on" if on else "off")
+
+
+async def test_taps_on_the_lamp_reach_home_assistant(hass: HomeAssistant) -> None:
+    """A push with no command behind it shows on, off and the new colour."""
+    entry = _entry()
+    client = _client()
+    entity_id = await _setup(hass, entry, client)
+
+    await _push(hass, client, EnodyFixtureState(1.0, None, (0.3127, 0.329)))
+    state = hass.states.get(entity_id)
+    assert state.state == "on"
+    assert state.attributes[ATTR_BRIGHTNESS] == 255
+    assert state.attributes[ATTR_XY_COLOR] == (0.3127, 0.329)
+
+    await _push(hass, client, EnodyFixtureState(0.0, None, (0.3127, 0.329)))
+    assert hass.states.get(entity_id).state == "off"
+
+    await _push(hass, client, EnodyFixtureState(0.001, 2200.0, None))
+    state = hass.states.get(entity_id)
+    assert state.state == "on"
+    assert state.attributes[ATTR_BRIGHTNESS] == 1
+    assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == 2200
+    client.async_display_fixture.assert_not_awaited()
+
+
+async def test_turn_on_restores_the_brightness_before_off(
+    hass: HomeAssistant,
+) -> None:
+    """An off push keeps the last brightness for the next plain turn on."""
+    entry = _entry()
+    client = _client()
+    entity_id = await _setup(hass, entry, client)
+    await _push(hass, client, EnodyFixtureState(0.5, 2700.0, None))
+    await _push(hass, client, EnodyFixtureState(0.0, 2700.0, None))
+
+    await hass.services.async_call(
+        LIGHT_DOMAIN,
+        SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: entity_id},
+        blocking=True,
     )
+
+    client.async_display_fixture.assert_awaited_once_with(
+        "fixture-1",
+        128 / 255,
+        color_temp_kelvin=2700,
+        xy_color=None,
+        transition=0,
+    )
+
+
+async def test_ended_push_session_refreshes_availability(
+    hass: HomeAssistant,
+) -> None:
+    """A push stream that ends makes the coordinator check the device at once."""
+    entry = _entry()
+    client = _client()
+    entity_id = await _setup(hass, entry, client)
+    await _push(hass, client, EnodyFixtureState(1.0, 2700.0, None))
+    client.async_get_info.reset_mock()
+    client.async_get_info.side_effect = EnodyCannotConnect("offline")
+
+    client.pushes.put_nowait(EnodyCannotConnect("session ended"))
+    await hass.async_block_till_done()
+
+    client.async_get_info.assert_awaited_once()
+    assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
+
+    client.async_get_info.side_effect = None
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(entity_id).state == "on"
 
 
 async def test_coordinator_updates_entity_availability(hass: HomeAssistant) -> None:
@@ -405,6 +562,12 @@ async def test_unload_removes_the_light(hass: HomeAssistant) -> None:
     entry = _entry()
     client = _client()
     entity_id = await _setup(hass, entry, client)
+    listener = entry.runtime_data.listener
+
+    async def disconnect() -> None:
+        assert listener.done() or listener.cancelling()
+
+    client.async_disconnect.side_effect = disconnect
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
@@ -412,6 +575,7 @@ async def test_unload_removes_the_light(hass: HomeAssistant) -> None:
     assert entry.state is ConfigEntryState.NOT_LOADED
     assert hass.states.get(entity_id).state == STATE_UNAVAILABLE
     client.async_disconnect.assert_awaited_once()
+    assert listener.cancelled()
 
 
 async def test_shutdown_disconnects_device(hass: HomeAssistant) -> None:
