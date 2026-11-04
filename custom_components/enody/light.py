@@ -14,9 +14,7 @@ from homeassistant.components.light import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import EnodyConfigEntry
 from .api import EnodyError
@@ -24,12 +22,11 @@ from .const import (
     DEFAULT_COLOR_TEMP_KELVIN,
     DEFAULT_XY_COLOR,
     DOMAIN,
-    MANUFACTURER,
     MAX_COLOR_TEMP_KELVIN,
     MIN_COLOR_TEMP_KELVIN,
-    MODEL,
 )
 from .coordinator import EnodyCoordinator
+from .entity import EnodyEntity
 
 LOGGER = getLogger(__name__)
 PARALLEL_UPDATES = 1
@@ -49,10 +46,9 @@ async def async_setup_entry(
     )
 
 
-class EnodyFixtureLight(CoordinatorEntity[EnodyCoordinator], LightEntity):
+class EnodyFixtureLight(EnodyEntity, LightEntity):
     """Representation of an Enody fixture."""
 
-    _attr_has_entity_name = True
     _attr_supported_features = LightEntityFeature.TRANSITION
     _attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.XY}
     _attr_min_color_temp_kelvin = MIN_COLOR_TEMP_KELVIN
@@ -74,19 +70,6 @@ class EnodyFixtureLight(CoordinatorEntity[EnodyCoordinator], LightEntity):
         self._attr_color_mode = ColorMode.COLOR_TEMP
         self._attr_color_temp_kelvin = DEFAULT_COLOR_TEMP_KELVIN
         self._attr_xy_color = DEFAULT_XY_COLOR
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return current device registry information."""
-        info = self.coordinator.data
-        return DeviceInfo(
-            identifiers={(DOMAIN, info.host_id)},
-            manufacturer=MANUFACTURER,
-            model=MODEL,
-            name=info.name,
-            serial_number=info.serial_number,
-            sw_version=info.firmware_version,
-        )
 
     @callback
     def _handle_coordinator_update(self) -> None:
