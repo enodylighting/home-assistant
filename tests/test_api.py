@@ -1,6 +1,7 @@
 """Tests for the enody-py adapter."""
 
 import asyncio
+import queue
 import sys
 import types
 import unittest
@@ -10,6 +11,7 @@ from typing import Any
 from unittest.mock import patch
 
 from custom_components.enody import api
+from custom_components.enody.const import FIXTURE_STATE_SUBJECT
 
 TOKEN_DATA = {
     "host_id": "98a316b1-bf8c-4000-8000-000000000001",
@@ -75,6 +77,23 @@ class FakeTransition:
     ) -> tuple[Any, Any, float]:
         """Build a linear transition."""
         return (configuration, flux, duration)
+
+
+def pushed_state(
+    flux: float,
+    cct: float | None = None,
+    xy: tuple[float, float] | None = None,
+    resource: str = "fixture-1",
+) -> types.SimpleNamespace:
+    """Build a fake enody.Event carrying a fixture state."""
+    configuration = types.SimpleNamespace(
+        cct=cct,
+        chromaticity=types.SimpleNamespace(x=xy[0], y=xy[1]) if xy else None,
+    )
+    return types.SimpleNamespace(
+        resource=resource,
+        state=(configuration, types.SimpleNamespace(value=flux)),
+    )
 
 
 class FakeFixture:
@@ -163,10 +182,14 @@ class FakeRuntime:
         self.active_connections = 0
         self.max_active_connections = 0
         self._state_lock = Lock()
+        self.subscriptions: list[str] = []
+        self.pushes: queue.Queue[Any] = queue.Queue()
+        self.waiting = Event()
 
     def connect(self) -> None:
-        """Connect the runtime."""
+        """Connect the runtime, dropping what an earlier session left."""
         self.connect_count += 1
+        self.pushes = queue.Queue()
         with self._state_lock:
             self.active_connections += 1
             self.max_active_connections = max(
@@ -179,12 +202,28 @@ class FakeRuntime:
             raise self.connect_error
 
     def disconnect(self) -> None:
-        """Disconnect the runtime."""
+        """Disconnect the runtime, which ends a wait for pushes."""
         self.disconnect_count += 1
         with self._state_lock:
             self.active_connections -= 1
+        self.pushes.put(RuntimeError("Canceled"))
         if self.disconnect_error is not None:
             raise self.disconnect_error
+
+    def subscribe(self, pattern: str) -> None:
+        """Record a subscription."""
+        self.subscriptions.append(pattern)
+
+    def next_event(self, timeout: float) -> Any:
+        """Return the next push, raise what ended the session, or time out."""
+        self.waiting.set()
+        try:
+            push = self.pushes.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if isinstance(push, Exception):
+            raise push
+        return push
 
     def is_connected(self) -> bool:
         """Return whether the fake transport is open."""
@@ -622,3 +661,139 @@ class EnodyApiTest(unittest.IsolatedAsyncioTestCase):
             if disconnect is not None:
                 await asyncio.wait_for(disconnect, 1)
         self.assertEqual(self.runtime.disconnect_count, 1)
+
+    async def test_each_new_session_subscribes_to_fixture_state(self) -> None:
+        """Every session asks for pushes once, including after a reconnect."""
+        client = self.client()
+        await client.async_get_info()
+        await client.async_display_fixture("fixture-1", 0.5)
+        self.assertEqual(self.runtime.subscriptions, [FIXTURE_STATE_SUBJECT])
+
+        self.runtime.live_errors = [TimeoutError("session died")]
+        await client.async_get_info()
+
+        self.assertEqual(
+            self.runtime.subscriptions,
+            [FIXTURE_STATE_SUBJECT, FIXTURE_STATE_SUBJECT],
+        )
+
+    async def test_next_state_reads_pushed_colour_and_flux(self) -> None:
+        """Blackbody and chromatic pushes map to one state type."""
+        client = self.client()
+        await client.async_get_info()
+        self.runtime.pushes.put(pushed_state(0.4, cct=2700.0))
+        self.runtime.pushes.put(pushed_state(0.1, xy=(0.3127, 0.329)))
+        self.runtime.pushes.put(pushed_state(0.0))
+
+        self.assertEqual(
+            await client.async_next_state(),
+            ("fixture-1", api.EnodyFixtureState(0.4, 2700.0, None)),
+        )
+        self.assertEqual(
+            await client.async_next_state(),
+            ("fixture-1", api.EnodyFixtureState(0.1, None, (0.3127, 0.329))),
+        )
+        self.assertEqual(
+            await client.async_next_state(),
+            ("fixture-1", api.EnodyFixtureState(0.0, None, None)),
+        )
+
+    async def test_commands_go_on_while_waiting_for_a_push(self) -> None:
+        """The wait does not hold the lock commands and polls take."""
+        client = api.EnodyClient(ThreadedFakeHass(), TOKEN_DATA, "192.0.2.10:8788")
+        await client.async_get_info()
+        listener = asyncio.create_task(client.async_next_state())
+        try:
+            waiting = await asyncio.to_thread(self.runtime.waiting.wait, 1)
+            self.assertTrue(waiting)
+
+            await asyncio.wait_for(client.async_display_fixture("fixture-1", 0.5), 1)
+            await asyncio.wait_for(client.async_get_info(), 1)
+
+            self.assertFalse(listener.done())
+            self.runtime.pushes.put(pushed_state(0.5, cct=2700.0))
+            push = await asyncio.wait_for(listener, 1)
+        finally:
+            listener.cancel()
+            await client.async_disconnect()
+
+        self.assertEqual(push, ("fixture-1", api.EnodyFixtureState(0.5, 2700.0, None)))
+
+    async def test_listener_waits_for_a_session_without_opening_one(self) -> None:
+        """Only polls and commands connect; the wait follows the session."""
+        client = api.EnodyClient(ThreadedFakeHass(), TOKEN_DATA, "192.0.2.10:8788")
+        with patch.object(api, "PUSH_WAIT_TIMEOUT_SECONDS", 0.01):
+            self.assertIsNone(await client.async_next_state())
+        self.assertEqual(self.runtime.connect_count, 0)
+
+        listener = asyncio.create_task(client.async_next_state())
+        try:
+            await asyncio.sleep(0.05)
+            self.assertFalse(listener.done())
+            await client.async_get_info()
+            waiting = await asyncio.to_thread(self.runtime.waiting.wait, 1)
+            self.assertTrue(waiting)
+            self.runtime.pushes.put(pushed_state(0.2, cct=3000.0))
+            push = await asyncio.wait_for(listener, 1)
+        finally:
+            listener.cancel()
+            await client.async_disconnect()
+
+        self.assertEqual(push, ("fixture-1", api.EnodyFixtureState(0.2, 3000.0, None)))
+        self.assertEqual(self.runtime.connect_count, 1)
+
+    async def test_disconnect_ends_a_wait_quietly(self) -> None:
+        """Unload and shutdown release the listener, waiting or not."""
+        client = api.EnodyClient(ThreadedFakeHass(), TOKEN_DATA, "192.0.2.10:8788")
+        sessionless = asyncio.create_task(client.async_next_state())
+        await asyncio.sleep(0.05)
+        await client.async_disconnect()
+        self.assertIsNone(await asyncio.wait_for(sessionless, 1))
+
+        await client.async_get_info()
+        listener = asyncio.create_task(client.async_next_state())
+        waiting = await asyncio.to_thread(self.runtime.waiting.wait, 1)
+        self.assertTrue(waiting)
+        await client.async_disconnect()
+
+        self.assertIsNone(await asyncio.wait_for(listener, 1))
+        self.assertEqual(self.runtime.disconnect_count, 1)
+
+    async def test_session_that_ends_by_itself_is_closed(self) -> None:
+        """A dead push stream drops its session, so the next poll reconnects."""
+        client = self.client()
+        await client.async_get_info()
+        self.runtime.pushes.put(ConnectionResetError("connection closed"))
+
+        with self.assertRaises(api.EnodyCannotConnect) as result:
+            await client.async_next_state()
+
+        self.assertIsInstance(result.exception.__cause__, ConnectionResetError)
+        self.assertEqual(self.runtime.disconnect_count, 1)
+        await client.async_get_info()
+        self.assertEqual(self.runtime.connect_count, 2)
+        self.assertEqual(len(self.runtime.subscriptions), 2)
+
+    async def test_reconnect_moves_the_wait_to_the_new_session(self) -> None:
+        """A session replaced after it died hands its listener the new one."""
+        client = api.EnodyClient(ThreadedFakeHass(), TOKEN_DATA, "192.0.2.10:8788")
+        await client.async_get_info()
+        old = self.runtime
+        listener = asyncio.create_task(client.async_next_state())
+        waiting = await asyncio.to_thread(old.waiting.wait, 1)
+        self.assertTrue(waiting)
+
+        new = FakeRuntime([self.fixture])
+        FakeWifiConnection.runtime = new
+        old.live_errors = [TimeoutError("session died")]
+        await client.async_get_info()
+
+        self.assertIsNone(await asyncio.wait_for(listener, 1))
+        self.assertEqual(old.disconnect_count, 1)
+        self.assertEqual(new.subscriptions, [FIXTURE_STATE_SUBJECT])
+        new.pushes.put(pushed_state(1.0, cct=2700.0))
+        self.assertEqual(
+            await asyncio.wait_for(client.async_next_state(), 1),
+            ("fixture-1", api.EnodyFixtureState(1.0, 2700.0, None)),
+        )
+        await client.async_disconnect()

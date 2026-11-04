@@ -5,12 +5,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from logging import getLogger
-from threading import Lock
+from threading import Condition, Lock
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 
-from .const import MODEL
+from .const import FIXTURE_STATE_SUBJECT, MODEL, PUSH_WAIT_TIMEOUT_SECONDS
 
 ApprovalCallback = Callable[[str], None]
 LOGGER = getLogger(__name__)
@@ -49,6 +49,15 @@ class EnodyDeviceInfo:
     def name(self) -> str:
         """Return the device name shown by Home Assistant."""
         return f"Enody {MODEL} {self.serial_number[:8]}"
+
+
+@dataclass(frozen=True)
+class EnodyFixtureState:
+    """A fixture's target as the device pushed it."""
+
+    flux: float
+    color_temp_kelvin: float | None
+    xy_color: tuple[float, float] | None
 
 
 def _load_enody() -> Any:
@@ -104,6 +113,7 @@ class EnodyClient:
         self._token_data = token_data
         self._endpoint = endpoint
         self._lock = Lock()
+        self._session_changed = Condition(self._lock)
         self._runtime: Any | None = None
 
     async def async_get_info(self) -> EnodyDeviceInfo:
@@ -169,6 +179,42 @@ class EnodyClient:
                     enody.Transition.linear(configuration, target_flux, transition)
                 )
 
+    async def async_next_state(self) -> tuple[str, EnodyFixtureState] | None:
+        """Wait for a fixture state the device pushes, or None after a while."""
+        return await self._hass.async_add_executor_job(self._next_state_sync)
+
+    def _next_state_sync(self) -> tuple[str, EnodyFixtureState] | None:
+        """Wait on the open session without the lock, so commands go on.
+
+        Only polls and commands open sessions. A session this client closed
+        or replaced ends the wait quietly; one that ended by itself is closed.
+        """
+        with self._lock:
+            if self._runtime is None:
+                self._session_changed.wait(PUSH_WAIT_TIMEOUT_SECONDS)
+            runtime = self._runtime
+        if runtime is None:
+            return None
+        try:
+            event = runtime.next_event(PUSH_WAIT_TIMEOUT_SECONDS)
+        except Exception as err:
+            with self._lock:
+                if self._runtime is not runtime:
+                    return None
+                self._disconnect_locked()
+            raise EnodyCannotConnect("The Enody session ended") from err
+        if event is None or event.resource is None or event.state is None:
+            return None
+        configuration, flux = event.state
+        chromaticity = configuration.chromaticity
+        return str(event.resource), EnodyFixtureState(
+            flux=float(flux.value),
+            color_temp_kelvin=configuration.cct,
+            xy_color=(
+                (chromaticity.x, chromaticity.y) if chromaticity is not None else None
+            ),
+        )
+
     @contextmanager
     def _connected_runtime(self) -> Iterator[tuple[Any, Any]]:
         """Reuse a connection proven alive and discard it only on failure.
@@ -198,7 +244,10 @@ class EnodyClient:
             ) from err
 
     def _prove_runtime_locked(self, enody: Any) -> None:
-        """Open a connection if there is none, then read from the device."""
+        """Open a subscribed connection if there is none, then read from it.
+
+        The subscription pushes the current state first, then every change.
+        """
         if self._runtime is not None and not self._runtime.is_connected():
             self._disconnect_locked()
         if self._runtime is None:
@@ -208,6 +257,8 @@ class EnodyClient:
                 self._endpoint,
             )
             self._runtime.connect()
+            self._runtime.subscribe(FIXTURE_STATE_SUBJECT)
+            self._session_changed.notify_all()
         _read_live_host(self._runtime)
 
     async def async_disconnect(self) -> None:
@@ -222,6 +273,7 @@ class EnodyClient:
     def _disconnect_locked(self) -> None:
         """Close and forget the runtime while the executor lock is held."""
         runtime, self._runtime = self._runtime, None
+        self._session_changed.notify_all()
         if runtime is not None:
             try:
                 runtime.disconnect()
