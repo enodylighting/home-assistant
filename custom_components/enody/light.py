@@ -1,7 +1,7 @@
 """Light platform for Enody fixtures."""
 
 from logging import getLogger
-from typing import Any
+from typing import Any, NoReturn
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -118,17 +118,7 @@ class EnodyFixtureLight(EnodyEntity, LightEntity):
                 transition=kwargs.get(ATTR_TRANSITION, 0),
             )
         except EnodyError as err:
-            self.coordinator.async_set_update_error(err)
-            await self.coordinator.async_request_refresh()
-            LOGGER.debug(
-                "Failed to turn on fixture %s",
-                self._fixture_id,
-                exc_info=True,
-            )
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="communication_error",
-            ) from err
+            await self._failed("turn on", err)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the light in its colour, so a tap on the lamp brings it back."""
@@ -147,17 +137,17 @@ class EnodyFixtureLight(EnodyEntity, LightEntity):
                 transition=kwargs.get(ATTR_TRANSITION, 0),
             )
         except EnodyError as err:
-            self.coordinator.async_set_update_error(err)
-            await self.coordinator.async_request_refresh()
-            LOGGER.debug(
-                "Failed to turn off fixture %s",
-                self._fixture_id,
-                exc_info=True,
-            )
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="communication_error",
-            ) from err
+            await self._failed("turn off", err)
         # A fade pushes its steps as it runs, so a plain turn on would come
         # back at the last one; it comes back at the level before the fade.
         self._attr_brightness = brightness
+
+    async def _failed(self, action: str, err: EnodyError) -> NoReturn:
+        """Show a failed command on the device, then tell the caller."""
+        self.coordinator.async_set_update_error(err)
+        await self.coordinator.async_request_refresh()
+        LOGGER.debug("Failed to %s fixture %s", action, self._fixture_id, exc_info=True)
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="communication_error",
+        ) from err
