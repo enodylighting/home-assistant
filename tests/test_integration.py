@@ -519,10 +519,12 @@ async def test_gestures_on_the_lamp_fire_its_event_entity(hass: HomeAssistant) -
         attributes = event.data["new_state"].attributes
         fired.append((attributes[ATTR_EVENT_TYPE], attributes.get(ATTR_TAP_COUNT)))
 
-    async_track_state_change_event(hass, gesture_id, record)
+    unsubscribe = async_track_state_change_event(hass, gesture_id, record)
     gestures = [("tap", 2), ("hold", 3), ("hold_end", None), ("tap", 2)]
     for event_type, tap_count in gestures:
         await _push(hass, client, EnodyGesture(event_type, tap_count))
+    await hass.async_block_till_done()
+    unsubscribe()
 
     assert fired == gestures
     assert hass.states.get(light_id).state == STATE_UNKNOWN
