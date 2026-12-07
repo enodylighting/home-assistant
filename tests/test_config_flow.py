@@ -481,12 +481,19 @@ async def test_reconfigure_updates_the_existing_entry(hass: object) -> None:
     async def pair(_flow: EnodyConfigFlow, _endpoint: str) -> dict[str, Any]:
         return await pairing_result
 
-    with patch.object(EnodyConfigFlow, "_async_pair", pair):
+    with (
+        patch.object(EnodyConfigFlow, "_async_pair", pair),
+        patch(
+            "custom_components.enody.async_setup_entry",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
         result = await hass.config_entries.flow.async_configure(
             result["flow_id"],
             {CONF_ENDPOINT: "192.0.2.20"},
         )
         result = await _finish_pairing(hass, result, pairing_result, TOKEN_DATA)
+        await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
