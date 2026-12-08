@@ -9,7 +9,7 @@
   "issue_tracker": "https://github.com/enodylighting/home-assistant/issues",
   "loggers": ["enody"],
   "requirements": ["enody==0.3.1"],
-  "version": "0.1.2",
+  "version": "0.2.0",
   "zeroconf": [
     {
       "type": "_enody._tcp.local.",
