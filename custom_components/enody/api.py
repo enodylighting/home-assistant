@@ -84,7 +84,7 @@ def _load_enody() -> Any:
 def _read_live_host(runtime: Any) -> Any:
     """Ask the device for host info, past the SDK's Python cache.
 
-    enody==0.3.0 caches Runtime.host() in Python and reports a dead socket as
+    enody==0.3.1 caches Runtime.host() in Python and reports a dead socket as
     connected, so a real request is the only way to learn a session has died.
     This reaches for a private attribute: recheck it when the SDK pin changes.
     """

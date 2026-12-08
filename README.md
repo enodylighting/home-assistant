@@ -148,11 +148,11 @@ tests HA 2026.9.4 in a separate Python 3.14 environment; its fixture pin is kept
 in the workflow, not in the development dependencies. The integration does not
 require HA 2026 or override HA's `aiohttp` version.
 
-The runtime dependency is pinned to `enody==0.3.0` in both `pyproject.toml` and
+The runtime dependency is pinned to `enody==0.3.1` in both `pyproject.toml` and
 the Home Assistant manifest. This release speaks the nested command set of EP01
 firmware 0.3.0 and refuses every command but host info on older firmware. It
 exposes the device-side Transition API and releases the Python GIL during
-blocking device operations. `enody==0.3.0` caches host info in Python and keeps
+blocking device operations. `enody==0.3.1` caches host info in Python and keeps
 reporting a dead socket as connected, so `api._read_live_host()` calls the
 private `runtime._runtime_rs.host()`. Recheck it, and the contract test in
 `tests/test_sdk.py`, when updating the SDK pin.
