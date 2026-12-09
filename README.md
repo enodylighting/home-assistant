@@ -9,16 +9,20 @@ physical approval flow, and exposes each fixture as a light with brightness,
 color temperature, XY color control, and device-side transitions. Communication
 stays on the local network.
 
-## Install with HACS
+## Install
 
-Until Enody is included in the default HACS catalog, add this repository as a
-custom repository:
+[![Open your Home Assistant instance and open a repository inside Home Assistant Marketplace or HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=enodylighting&repository=home-assistant&category=integration)
 
-1. In HACS, open the menu and choose **Custom repositories**.
-2. Add `https://github.com/enodylighting/home-assistant` as an **Integration**.
-3. Install **Enody** and restart Home Assistant.
-4. Open **Settings > Devices & services > Add integration**, then select
+1. Click the button above to open **Enody** in **Marketplace** (Home Assistant
+   2026.11+) or **HACS** (older versions).
+2. Install **Enody** and restart Home Assistant.
+3. Open **Settings > Devices & services > Add integration**, then select
    **Enody**.
+
+To add the repository manually instead of using the link, open **Settings >
+Marketplace** (or **HACS** on older versions), open the menu and choose
+**Custom repositories**, add `https://github.com/enodylighting/home-assistant`
+as an **Integration**, then install **Enody** and restart Home Assistant.
 
 ## Install manually
 
